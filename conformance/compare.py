@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Compare checked native Makoto against the Rust versions used by Iroha."""
+import argparse
+from hashlib import sha512
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+HERE = Path(__file__).resolve().parent
+
+
+def cases():
+    # RFC 8032 section 7.1. The last message crosses a SHA-512 block boundary
+    # when prefixed by the signature point and public key.
+    key = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    sig = bytes.fromhex(
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    )
+    yield "RFC 1", key, sig, b"", "11"
+    key2 = bytes.fromhex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+    yield "RFC 2", key2, bytes.fromhex(
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+        "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    ), b"r", "11"
+    yield "RFC 3", bytes.fromhex(
+        "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+    ), bytes.fromhex(
+        "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac"
+        "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+    ), bytes.fromhex("af82"), "11"
+    yield "RFC SHA(abc)", bytes.fromhex(
+        "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf"
+    ), bytes.fromhex(
+        "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b589"
+        "09351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704"
+    ), sha512(b"abc").digest(), "11"
+
+    # C2SP CCTV ed25519vectors #7, revision 5ea85644bd035c555900a2f707f7e4c31ea65ced.
+    # Both points have a nonzero torsion component. See CCTV-LICENSE.
+    yield "mixed order", bytes.fromhex(
+        "10eb7c3acfb2bed3e0d6ab89bf5a3d6afddd1176ce4812e38d9fd485058fdb1f"
+    ), bytes.fromhex(
+        "36684ea91032ba5b1dbab2d02f4debc74c3327f2b3802e2e4d371aa42b12b56b"
+        "bbfd00bd9c259d8d222d15e67a3d8228585050dbb9b9585be20d8fadc721da03"
+    ), b"ed25519vectors", "10"
+
+    def le(n):
+        return n.to_bytes(32, "little")
+
+    r, s = sig[:32], sig[32:]
+    order = 2**252 + 27742317777372353535851937790883648493
+    yield "wrong message", key, sig, b"\0", "00"
+    yield "wrong key", key2, sig, b"", "00"
+    yield "changed R", key, bytes([r[0] ^ 1]) + sig[1:], b"", "00"
+    yield "changed S", key, r + bytes([s[0] ^ 1]) + s[1:], b"", "00"
+    yield "S = L", key, r + le(order), b"", "00"
+    yield "S + L", key, r + le(int.from_bytes(s, "little") + order), b"", "00"
+    for name, point in [
+        ("identity", le(1)),
+        ("small order", le(0)),
+        ("invalid point", le(2)),
+        ("noncanonical identity", le(2**255 - 18)),
+    ]:
+        yield f"{name} key", point, sig, b"", "00"
+        yield f"{name} R", key, point + s, b"", "00"
+
+
+def native(kamotsu, vectors):
+    # Generate fixed-size arrays so each message reaches the slice API at its
+    # exact length, including zero. There is no external codec in this path.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        (root / "src").mkdir()
+        dependency = os.path.relpath(HERE.parent, root)
+        (root / "Kamotsu.toml").write_text(f'''[package]
+name = "ed_vectors"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[dependencies]
+ed25519_dalek = {{ path = "{dependency}" }}
+
+[capabilities]
+io = true
+''')
+        source = ["fn main() -> u8 uses io {"]
+        for i, (_, key, sig, message, _) in enumerate(vectors):
+            for name, data in [("key", key), ("sig", sig), ("msg", message)]:
+                value = list(data) if data else "[0u8; 0]"
+                source.append(f"let {name}{i}: [u8; {len(data)}] = {value};")
+            for policy in ("strict", "prime_order"):
+                source.append(
+                    f"let {policy}{i} = ed25519_dalek::verify_{policy}"
+                    f"(&key{i}, &sig{i}, &msg{i});"
+                )
+                source.append(f"print_uint(if {policy}{i} {{ 1 }} else {{ 0 }});")
+            source.append("println();")
+        source.append("0\n}")
+        (root / "src/main.mkt").write_text("\n".join(source))
+        subprocess.run([kamotsu, "--package", root, "build"], check=True)
+        return subprocess.check_output([root / "target/debug/ed_vectors"], text=True).splitlines()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kamotsu", default="kamotsu")
+    parser.add_argument("--reference", type=Path, help="use an already built reference.rs binary")
+    args = parser.parse_args()
+    vectors = list(cases())
+    lines = "".join(
+        f"{key.hex()} {sig.hex()} {msg.hex()}\n" for _, key, sig, msg, _ in vectors
+    )
+    cmd = [args.reference.resolve()] if args.reference else ["cargo", "run", "--locked", "--quiet"]
+    rust = subprocess.check_output(cmd, cwd=HERE, text=True, input=lines).splitlines()
+    makoto = native(shutil.which(args.kamotsu) or args.kamotsu, vectors)
+    for (name, _, _, _, expected), a, b in zip(vectors, rust, makoto, strict=True):
+        if a != expected or b != expected:
+            raise SystemExit(f"{name}: expected {expected}, Rust {a}, Makoto {b}")
+    print(f"{len(vectors)} cases agree for both strict and prime-order verification")
+
+
+if __name__ == "__main__":
+    main()

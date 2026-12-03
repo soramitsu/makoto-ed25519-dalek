@@ -1,0 +1,15 @@
+[package]
+name = "ed25519_dalek"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["ed25519_dalek"]
+
+[dependencies]
+curve25519_dalek = { path = "../curve25519_dalek" }
+ed25519 = { path = "../ed25519" }
+sha2 = { path = "../sha2" }

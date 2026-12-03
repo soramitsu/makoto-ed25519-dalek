@@ -1,0 +1,180 @@
+use sha512::Algorithm;
+
+// Hash the original wire bytes, streaming the message without a concatenation buffer.
+fn challenge(r: &[u8; 32], key: &[u8; 32], message: &[u8]) -> [u8; 64] {
+    let mut ctx = sha512::new(Algorithm::Sha512);
+    sha512::update(&mut ctx, &r);
+    sha512::update(&mut ctx, &key);
+    sha512::update(&mut ctx, &message);
+    let mut digest = [0u8; 64];
+    let ok = sha512::finalize(&ctx, &mut digest);
+    assert ok;
+    digest
+}
+
+pub fn verify_strict(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool {
+    let sig = ed25519::from_bytes(&signature);
+    let digest = challenge(&sig.r, &key, &message);
+    edwards::verify_equation(&key, &sig.r, &sig.s, &digest)
+}
+
+pub fn verify_prime_order(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool {
+    if !edwards::is_prime_order_key(&key) {
+        return false;
+    }
+    // With A in the prime subgroup, [s]B - [k]A is in it too.
+    // Strict verification compares its canonical encoding to R and excludes small order.
+    verify_strict(&key, &signature, &message)
+}
+
+// SHA-512 of R || A || M for RFC 8032 section 7.1, TEST 2.
+#[test]
+fn challenge_hashes_wire_order() {
+    let key: [u8; 32] = [
+        61,
+        64,
+        23,
+        195,
+        232,
+        67,
+        137,
+        90,
+        146,
+        183,
+        10,
+        167,
+        77,
+        27,
+        126,
+        188,
+        156,
+        152,
+        44,
+        207,
+        46,
+        196,
+        150,
+        140,
+        192,
+        205,
+        85,
+        241,
+        42,
+        244,
+        102,
+        12,
+    ];
+    let r: [u8; 32] = [
+        146,
+        160,
+        9,
+        169,
+        240,
+        212,
+        202,
+        184,
+        114,
+        14,
+        130,
+        11,
+        95,
+        100,
+        37,
+        64,
+        162,
+        178,
+        123,
+        84,
+        22,
+        80,
+        63,
+        143,
+        179,
+        118,
+        34,
+        35,
+        235,
+        219,
+        105,
+        218,
+    ];
+    let msg = [114u8];
+    let expected: [u8; 64] = [
+        162,
+        113,
+        223,
+        13,
+        43,
+        13,
+        3,
+        189,
+        23,
+        180,
+        237,
+        154,
+        75,
+        106,
+        253,
+        223,
+        46,
+        115,
+        40,
+        127,
+        214,
+        48,
+        241,
+        161,
+        55,
+        216,
+        124,
+        232,
+        115,
+        165,
+        145,
+        204,
+        49,
+        182,
+        221,
+        133,
+        42,
+        152,
+        181,
+        221,
+        18,
+        38,
+        254,
+        153,
+        61,
+        130,
+        40,
+        39,
+        140,
+        235,
+        162,
+        31,
+        128,
+        184,
+        252,
+        149,
+        152,
+        106,
+        112,
+        215,
+        30,
+        223,
+        63,
+        175,
+    ];
+    let actual = challenge(&r, &key, &msg);
+    assert actual == expected;
+}
+
+#[test]
+fn rejects_out_of_range_encodings() {
+    let key = [255u8; 32];
+    let signature = [255u8; 64];
+    let message = [0u8; 0];
+    let strict = verify_strict(&key, &signature, &message);
+    let prime = verify_prime_order(&key, &signature, &message);
+    assert !strict && !prime;
+}

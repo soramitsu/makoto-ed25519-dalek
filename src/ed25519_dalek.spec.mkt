@@ -1,0 +1,6 @@
+/// Ordinary Ed25519 with the single-signature checks of Dalek verify_strict.
+/// Only use this variable-time function on public inputs.
+pub fn verify_strict(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool;
+
+/// Iroha admission additionally requires a canonical, nonidentity, prime-order key.
+pub fn verify_prime_order(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool;

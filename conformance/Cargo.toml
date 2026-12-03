@@ -1,0 +1,15 @@
+[package]
+name = "ed25519-dalek-reference"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "reference"
+path = "reference.rs"
+
+[dependencies]
+ed25519-dalek = "=3.0.0"
+curve25519-dalek = "=5.0.0"
