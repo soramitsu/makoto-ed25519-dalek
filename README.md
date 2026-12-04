@@ -1,7 +1,6 @@
 # ed25519_dalek for Makoto
 
-This [Apache-2.0](LICENSE) Kamotsu library verifies ordinary Ed25519 signatures
-over public messages. The runtime consists entirely of Makoto. It streams
+This [Apache-2.0](LICENSE) Kamotsu library creates and verifies ordinary Ed25519 signatures. The runtime consists entirely of Makoto. It streams
 `SHA-512(R || A || message)` using the original wire bytes and passes the
 digest to `curve25519_dalek` for reduction and point arithmetic.
 
@@ -22,9 +21,11 @@ slice, in that order, and return a boolean.
   canonical encoding and excludes the identity. This proves subgroup
   membership of R without a second subgroup multiplication.
 
-The implementation is variable-time and intended for public verification.
-It does not implement signing, key storage, Ed25519ph, contexts or batch
-verification. It has no independent audit or formal correctness proof here.
+## Signing
+
+`public_key(seed)` derives the verification key from a 32-byte Ed25519 seed. `sign(seed, message, used, out)` produces the deterministic 64-byte ordinary Ed25519 signature over the first `used` bytes of the message. An invalid extent preserves the output. Public keys are derived from the same seed for signing. The Rust comparison checks complete signatures and public keys across SHA-512 padding boundaries, including RFC 8032 test 1.
+
+The verifier uses variable-time arithmetic on public inputs. The signing path uses fixed scalar schedules and mask-based selections in the Makoto source. Generated code timing and erasure of compiler-generated copies of secrets have not undergone independent review.
 
 ## Build and test
 

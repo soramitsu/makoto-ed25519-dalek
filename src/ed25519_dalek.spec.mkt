@@ -4,3 +4,11 @@ pub fn verify_strict(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bo
 
 /// Iroha admission additionally requires a canonical, nonidentity, prime-order key.
 pub fn verify_prime_order(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool;
+
+/// Derive an RFC 8032 Ed25519 verification key from the original 32-byte seed.
+pub fn public_key(seed: &[u8; 32]) -> [u8; 32];
+
+/// Sign exactly the message prefix with ordinary deterministic Ed25519.
+pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) -> bool
+    ensures result <==> used <= message.len()
+    ensures !result ==> out == old(out);

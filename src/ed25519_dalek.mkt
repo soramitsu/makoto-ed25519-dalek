@@ -12,6 +12,71 @@ fn challenge(r: &[u8; 32], key: &[u8; 32], message: &[u8]) -> [u8; 64] {
     digest
 }
 
+fn expanded(seed: &[u8; 32]) -> [u8; 64] {
+    let mut h = [0u8; 64];
+    let ok = sha512::digest(Algorithm::Sha512, &seed, &mut h);
+    assert ok;
+    h[0] &= 248;
+    h[31] &= 63;
+    h[31] |= 64;
+    h
+}
+
+fn half(h: &[u8; 64], offset: usize) -> [u8; 32]
+    requires offset <= 32
+{
+    let mut bytes = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        bytes[i] = h[offset + i];
+        i += 1;
+    }
+    bytes
+}
+
+pub fn public_key(seed: &[u8; 32]) -> [u8; 32] {
+    let h = expanded(&seed);
+    let a = half(&h, 0);
+    edwards::basepoint_bytes(&a)
+}
+
+pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) -> bool {
+    if used > message.len() {
+        return false;
+    }
+    let h = expanded(&seed);
+    let a = half(&h, 0);
+    let prefix = half(&h, 32);
+    let key = edwards::basepoint_bytes(&a);
+    let mut nonce = sha512::new(Algorithm::Sha512);
+    sha512::update(&mut nonce, &prefix);
+    let n = sha512::update_prefix(&mut nonce, &message, used);
+    let mut wide = [0u8; 64];
+    let hashed = sha512::finalize(&nonce, &mut wide);
+    assert n && hashed;
+    let r = edwards::reduce_scalar(&wide);
+    let encoded = edwards::basepoint_bytes(&r);
+    let mut ctx = sha512::new(Algorithm::Sha512);
+    sha512::update(&mut ctx, &encoded);
+    sha512::update(&mut ctx, &key);
+    let k = sha512::update_prefix(&mut ctx, &message, used);
+    let final_hash = sha512::finalize(&ctx, &mut wide);
+    assert k && final_hash;
+    let challenge_scalar = edwards::reduce_scalar(&wide);
+    let response = edwards::scalar_mul_add(&challenge_scalar, &a, &r);
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[i] = encoded[i];
+        out[i + 32] = response[i];
+        i += 1;
+    }
+    true
+}
+
 pub fn verify_strict(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool {
     let sig = ed25519::from_bytes(&signature);
     let digest = challenge(&sig.r, &key, &message);
@@ -177,4 +242,14 @@ fn rejects_out_of_range_encodings() {
     let strict = verify_strict(&key, &signature, &message);
     let prime = verify_prime_order(&key, &signature, &message);
     assert !strict && !prime;
+}
+
+#[test]
+fn invalid_signing_extent_preserves_output() {
+    let seed = [0u8; 32];
+    let mut out = [42u8; 64];
+    let message = [1u8; 4];
+    let invalid = sign(&seed, &message, 5, &mut out);
+    let original = [42u8; 64];
+    assert !invalid && out == original;
 }

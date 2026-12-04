@@ -69,7 +69,7 @@ def cases():
         yield f"{name} R", key, point + s, b"", "00"
 
 
-def native(kamotsu, vectors):
+def native(kamotsu, vectors, signing):
     # Generate fixed-size arrays so each message reaches the slice API at its
     # exact length, including zero. There is no external codec in this path.
     with tempfile.TemporaryDirectory() as tmp:
@@ -102,6 +102,14 @@ io = true
                 )
                 source.append(f"print_uint(if {policy}{i} {{ 1 }} else {{ 0 }});")
             source.append("println();")
+        for i, (seed, msg, expected) in enumerate(signing):
+            for name, data in [("seed", seed), ("body", msg + b"ignored tail"),
+                               ("pk", expected[:32]), ("expected", expected[32:])]:
+                source.append(f"let {name}{i}: [u8; {len(data)}] = {list(data)};")
+            source += [f"let got{i} = ed25519_dalek::public_key(&seed{i});",
+                       f"let mut out{i} = [0u8; 64];",
+                       f"let ok{i} = ed25519_dalek::sign(&seed{i}, &body{i}, {len(msg)}, &mut out{i});",
+                       f"if !ok{i} || got{i} != pk{i} || out{i} != expected{i} {{ return 1; }}"]
         source.append("0\n}")
         (root / "src/main.mkt").write_text("\n".join(source))
         subprocess.run([kamotsu, "--package", root, "build"], check=True)
@@ -119,11 +127,22 @@ def main():
     )
     cmd = [args.reference.resolve()] if args.reference else ["cargo", "run", "--locked", "--quiet"]
     rust = subprocess.check_output(cmd, cwd=HERE, text=True, input=lines).splitlines()
-    makoto = native(shutil.which(args.kamotsu) or args.kamotsu, vectors)
+    rfc_seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    seeds = [(rfc_seed, b"")] + [
+        (sha512(f"public signing fixture {n}".encode()).digest()[:32],
+         bytes((i * 19 + n) % 256 for i in range(n)))
+        for n in (1, 2, 47, 48, 79, 80, 111, 112, 127, 128, 129, 257, 1024)]
+    requests = "".join(f"sign {seed.hex()} {msg.hex()}\n" for seed, msg in seeds)
+    reference = subprocess.check_output(cmd, cwd=HERE, text=True, input=requests).splitlines()
+    signing = [(seed, msg, bytes.fromhex(row)) for (seed, msg), row in zip(seeds, reference, strict=True)]
+    _, key, sig, _, _ = vectors[0]
+    if signing[0][2] != key + sig:
+        raise AssertionError("Rust output differs from RFC 8032 test 1")
+    makoto = native(shutil.which(args.kamotsu) or args.kamotsu, vectors, signing)
     for (name, _, _, _, expected), a, b in zip(vectors, rust, makoto, strict=True):
         if a != expected or b != expected:
             raise SystemExit(f"{name}: expected {expected}, Rust {a}, Makoto {b}")
-    print(f"{len(vectors)} cases agree for both strict and prime-order verification")
+    print(f"{len(vectors)} cases agree for both strict and prime-order verification; {len(signing)} full signatures and derived keys matched Rust")
 
 
 if __name__ == "__main__":

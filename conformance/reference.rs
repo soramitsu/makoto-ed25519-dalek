@@ -1,5 +1,5 @@
 //! Public verification oracle. Input lines contain hex key, signature and message.
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::io::{self, BufRead};
 
 fn bytes(hex: &str) -> Vec<u8> {
@@ -27,6 +27,16 @@ fn main() {
     for line in io::stdin().lock().lines() {
         let line = line.unwrap();
         let mut fields = line.split(' ');
+        if let Some(rest) = line.strip_prefix("sign ") {
+            let (seed, message) = rest.split_once(' ').unwrap();
+            let secret = SigningKey::from_bytes(&bytes(seed).try_into().unwrap());
+            let signature = secret.sign(&bytes(message));
+            for byte in secret.verifying_key().as_bytes().iter().chain(signature.to_bytes().iter()) {
+                print!("{byte:02x}");
+            }
+            println!();
+            continue;
+        }
         let key: [u8; 32] = bytes(fields.next().unwrap()).try_into().unwrap();
         let wire = bytes(fields.next().unwrap());
         let message = bytes(fields.next().unwrap());
