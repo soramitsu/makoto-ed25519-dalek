@@ -12,3 +12,6 @@ pub fn public_key(seed: &[u8; 32]) -> [u8; 32];
 pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) -> bool
     ensures result <==> used <= message.len()
     ensures !result ==> out == old(out);
+
+/// Apply Iroha's prime-order verification to exactly the initialized prefix of a message.
+pub fn verify_prime_order_prefix(key: &[u8; 32], signature: &[u8; 64], message: &[u8], used: usize) -> bool;

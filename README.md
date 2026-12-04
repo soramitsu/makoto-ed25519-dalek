@@ -42,6 +42,8 @@ kamotsu test
 python3 conformance/compare.py
 ```
 
+The initialized-prefix API `verify_prime_order_prefix` authenticates exactly the supplied byte count in a reusable buffer, including an empty message. A count beyond the buffer fails before group operations.
+
 The interpreter tests exercise the hash transcript and early rejection paths.
 Full scalar multiplication can exceed its ten-million-step budget. The
 comparison uses a checked native Makoto executable and a separate locked Rust

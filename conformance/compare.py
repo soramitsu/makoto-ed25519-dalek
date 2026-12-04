@@ -101,6 +101,10 @@ io = true
                     f"(&key{i}, &sig{i}, &msg{i});"
                 )
                 source.append(f"print_uint(if {policy}{i} {{ 1 }} else {{ 0 }});")
+            padded = message + b"unread capacity"
+            source.append(f"let padded{i}: [u8; {len(padded)}] = {list(padded)};")
+            source.append(f"let prefix{i} = ed25519_dalek::verify_prime_order_prefix(&key{i}, &sig{i}, &padded{i}, {len(message)});")
+            source.append(f"if prefix{i} != prime_order{i} {{ return 1; }}")
             source.append("println();")
         for i, (seed, msg, expected) in enumerate(signing):
             for name, data in [("seed", seed), ("body", msg + b"ignored tail"),

@@ -1,14 +1,14 @@
 use sha512::Algorithm;
 
 // Hash the original wire bytes, streaming the message without a concatenation buffer.
-fn challenge(r: &[u8; 32], key: &[u8; 32], message: &[u8]) -> [u8; 64] {
+fn challenge(r: &[u8; 32], key: &[u8; 32], message: &[u8], used: usize) -> [u8; 64] {
     let mut ctx = sha512::new(Algorithm::Sha512);
     sha512::update(&mut ctx, &r);
     sha512::update(&mut ctx, &key);
-    sha512::update(&mut ctx, &message);
+    let appended = sha512::update_prefix(&mut ctx, &message, used);
     let mut digest = [0u8; 64];
     let ok = sha512::finalize(&ctx, &mut digest);
-    assert ok;
+    assert ok && appended;
     digest
 }
 
@@ -79,17 +79,20 @@ pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) ->
 
 pub fn verify_strict(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool {
     let sig = ed25519::from_bytes(&signature);
-    let digest = challenge(&sig.r, &key, &message);
+    let digest = challenge(&sig.r, &key, &message, message.len());
     edwards::verify_equation(&key, &sig.r, &sig.s, &digest)
 }
 
 pub fn verify_prime_order(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool {
-    if !edwards::is_prime_order_key(&key) {
-        return false;
-    }
-    // With A in the prime subgroup, [s]B - [k]A is in it too.
-    // Strict verification compares its canonical encoding to R and excludes small order.
-    verify_strict(&key, &signature, &message)
+    verify_prime_order_prefix(&key, &signature, &message, message.len())
+}
+
+pub fn verify_prime_order_prefix(key: &[u8; 32], signature: &[u8; 64], message: &[u8], used: usize) -> bool {
+    if used > message.len() || !edwards::is_prime_order_key(&key) { return false; }
+    // The strict equation against a prime-order A also binds R to the prime subgroup.
+    let sig = ed25519::from_bytes(&signature);
+    let digest = challenge(&sig.r, &key, &message, used);
+    edwards::verify_equation(&key, &sig.r, &sig.s, &digest)
 }
 
 // SHA-512 of R || A || M for RFC 8032 section 7.1, TEST 2.
@@ -230,7 +233,7 @@ fn challenge_hashes_wire_order() {
         63,
         175,
     ];
-    let actual = challenge(&r, &key, &msg);
+    let actual = challenge(&r, &key, &msg, msg.len());
     assert actual == expected;
 }
 
@@ -252,4 +255,13 @@ fn invalid_signing_extent_preserves_output() {
     let invalid = sign(&seed, &message, 5, &mut out);
     let original = [42u8; 64];
     assert !invalid && out == original;
+}
+
+#[test]
+fn out_of_bounds_verification_precedes_group_work() {
+    let key = [0u8; 32];
+    let sig = [0u8; 64];
+    let msg = [0u8; 1];
+    let valid = verify_prime_order_prefix(&key, &sig, &msg, 2);
+    assert !valid;
 }
