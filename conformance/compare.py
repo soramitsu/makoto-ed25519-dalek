@@ -105,6 +105,10 @@ io = true
             source.append(f"let padded{i}: [u8; {len(padded)}] = {list(padded)};")
             source.append(f"let prefix{i} = ed25519_dalek::verify_prime_order_prefix(&key{i}, &sig{i}, &padded{i}, {len(message)});")
             source.append(f"if prefix{i} != prime_order{i} {{ return 1; }}")
+            surrounded = b"prefix" + message + b"suffix"
+            source.append(f"let window{i}: [u8; {len(surrounded)}] = {list(surrounded)};")
+            source.append(f"let range{i} = ed25519_dalek::verify_prime_order_range(&key{i}, &sig{i}, &window{i}, 6, {6+len(message)});")
+            source.append(f"if range{i} != prime_order{i} {{ return 1; }}")
             source.append("println();")
         for i, (seed, msg, expected) in enumerate(signing):
             for name, data in [("seed", seed), ("body", msg + b"ignored tail"),
