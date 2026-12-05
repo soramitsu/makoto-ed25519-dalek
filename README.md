@@ -29,6 +29,36 @@ slice, in that order, and return a boolean.
 
 The verifier uses variable-time arithmetic on public inputs. The signing path uses fixed scalar schedules and mask-based selections in the Makoto source. Generated code timing and erasure of compiler-generated copies of secrets have not undergone independent review.
 
+## Batch verification
+
+`verify_batch_admitted(keys, xs, signatures, messages, ends, lo, hi)` returns
+the verdict of the Rust node's `ed25519_verify_batch_preparsed_deterministic`
+(iroha_crypto, with an empty success cache) for entries `lo..hi`. Entry i is
+the key at `keys[32 i]`, the 64-byte signature at `signatures[64 i]` and the
+message `messages[ends[i - 1]..ends[i]]`. Keys are first admitted once with
+`admit_key`, which stores the canonical x coordinate in `xs`. One entry uses
+the single equation with the node's zero-weight rule. Two or more entries
+require a prime-order R for each and then ed25519-dalek 3.0.0's
+`verify_batch` equation with the 128-bit weights drawn from the same Merlin
+transcript (STROBE-128 over Keccak-f[1600], from the `keccak` package), so
+the verdicts are identical and not merely equally likely. Batches above
+1024 entries are summed in groups of 1024 into one accumulator.
+`first_bad_admitted` reproduces the node's first-bad bisection, and
+`verify_batch` admits raw keys first, like
+`ed25519_verify_batch_deterministic`. Signatures are fixed at 64 bytes, so a
+caller rejects other lengths before the call. Everything here is variable
+time and only for public inputs.
+
+The comparison runs 128 batches against the Rust node's functions: valid
+batches of 1, 2, 3, 8, 64, 256 and 1024 entries, each also with a bad
+message, s or R at the first, middle and last position; 1500 entries, valid
+and with a bad s at those positions; every rejected
+single-signature vector inside a 40-entry batch, all of them together,
+repeated keys and an empty batch. For each it compares the raw and preparsed
+verdicts, the first bad index, the per-entry decisions of the gossip path
+(chunks of 64, first bad entry rejected, the rest verified singly) and the
+block verdict.
+
 ## Build and test
 
 Clone the dependencies into sibling directories matching the manifest.
@@ -36,6 +66,7 @@ Clone the dependencies into sibling directories matching the manifest.
 ```sh
 git clone https://github.com/soramitsu/makoto-curve25519-dalek.git curve25519_dalek
 git clone https://github.com/soramitsu/makoto-ed25519.git ed25519
+git clone https://github.com/soramitsu/makoto-keccak.git keccak
 git clone https://github.com/soramitsu/makoto-sha2.git sha2
 git clone https://github.com/soramitsu/makoto-ed25519-dalek.git ed25519_dalek
 cd ed25519_dalek

@@ -138,6 +138,543 @@ pub fn verify_prime_order_range(
     edwards::verify_prime_order(&key, &sig.r, &sig.s, &digest)
 }
 
+// Batch verification, as the Rust node runs it: iroha_crypto's
+// ed25519_verify_batch_preparsed_deterministic with an empty success cache.
+// One entry uses the single equation, with the zero-weight rule of the
+// "ecc-batch" feature. Two or more entries require a strict R for each, then
+// ed25519-dalek 3.0.0's verify_batch: canonical s and the equation
+// [-sum z_i s_i]B + sum [z_i]R_i + sum [z_i k_i]A_i = 0, with 128-bit weights
+// z_i drawn from its Merlin transcript. The weights here are the same ones,
+// from the same transcript, so the verdicts are the same and not only
+// equally likely. Every input is public; the code is variable time.
+
+// STROBE-128/1600 (strobe-rs 0.13) as Merlin 1.0 uses it. Only the operations
+// with the flags A, A|C (key), I|A|C (prf) and their metadata forms occur, so
+// the transport-direction rule of the T flag never applies.
+const RATE: usize = 166;
+const FLAG_AD: u8 = 2;
+const FLAG_META_AD: u8 = 18;
+const FLAG_KEY: u8 = 6;
+const FLAG_PRF: u8 = 7;
+// The verifier splits its multi-scalar product into groups of this many entries.
+const GROUP: usize = 1024;
+// L - 1, which negates a scalar by multiplication.
+const MINUS_ONE: [u8; 32] = [
+    236,
+    211,
+    245,
+    92,
+    26,
+    99,
+    18,
+    88,
+    214,
+    156,
+    247,
+    162,
+    222,
+    249,
+    222,
+    20,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    16,
+];
+
+#[derive(Copy)]
+struct Strobe {
+    lanes: [u64; 25],
+    pos: usize,
+    pos_begin: usize,
+}
+
+fn shift_of(at: usize) -> u32 {
+    (8 * (at % 8)) as u32
+}
+
+fn run_f(s: &mut Strobe) {
+    let pos = s.pos;
+    let begin = s.pos_begin as u64;
+    s.lanes[pos / 8] ^= begin << shift_of(pos);
+    s.lanes[(pos + 1) / 8] ^= 4u64 << shift_of(pos + 1);
+    s.lanes[(RATE + 1) / 8] ^= 128u64 << shift_of(RATE + 1);
+    keccak::f1600(&mut s.lanes);
+    s.pos = 0;
+    s.pos_begin = 0;
+}
+
+fn advance(s: &mut Strobe) {
+    s.pos += 1;
+    if s.pos == RATE {
+        run_f(&mut s);
+    }
+}
+
+fn absorb_byte(s: &mut Strobe, b: u8) {
+    let pos = s.pos;
+    s.lanes[pos / 8] ^= (b as u64) << shift_of(pos);
+    advance(&mut s);
+}
+
+fn absorb(s: &mut Strobe, data: &[u8], start: usize, end: usize) {
+    let mut i = start;
+    while i < end
+        decreases end - i
+    {
+        absorb_byte(&mut s, data[i]);
+        i += 1;
+    }
+}
+
+fn overwrite_zero(s: &mut Strobe, n: usize) {
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let pos = s.pos;
+        let lane = s.lanes[pos / 8];
+        s.lanes[pos / 8] = lane ^ (lane & (255u64 << shift_of(pos)));
+        advance(&mut s);
+        i += 1;
+    }
+}
+
+fn squeeze_byte(s: &mut Strobe) -> u8 {
+    let pos = s.pos;
+    let lane = s.lanes[pos / 8];
+    let byte = (lane >> shift_of(pos)) & 255;
+    s.lanes[pos / 8] = lane ^ (byte << shift_of(pos));
+    advance(&mut s);
+    byte as u8
+}
+
+fn begin_op(s: &mut Strobe, flags: u8) {
+    let previous = s.pos_begin;
+    s.pos_begin = s.pos + 1;
+    absorb_byte(&mut s, previous as u8);
+    absorb_byte(&mut s, flags);
+    // C and K force a permutation before the operation's data.
+    if (flags & 36) != 0 && s.pos != 0 {
+        run_f(&mut s);
+    }
+}
+
+fn absorb_length(s: &mut Strobe, n: usize) {
+    absorb_byte(&mut s, (n & 255) as u8);
+    absorb_byte(&mut s, ((n >> 8) & 255) as u8);
+    absorb_byte(&mut s, ((n >> 16) & 255) as u8);
+    absorb_byte(&mut s, ((n >> 24) & 255) as u8);
+}
+
+// Merlin append_message: meta-AD of the label and the 32-bit length, then AD.
+fn append_message(s: &mut Strobe, label: &[u8], message: &[u8], start: usize, end: usize) {
+    begin_op(&mut s, FLAG_META_AD);
+    absorb(&mut s, &label, 0, label.len());
+    absorb_length(&mut s, end - start);
+    begin_op(&mut s, FLAG_AD);
+    absorb(&mut s, &message, start, end);
+}
+
+// Merlin's Transcript::new(b"ed25519 batch verification").
+fn batch_transcript() -> Strobe {
+    let mut s = Strobe { lanes: [0u64; 25], pos: 0, pos_begin: 0 };
+    let init = b"\x01\xa8\x01\x00\x01\x60STROBEv1.0.2";
+    let mut i: usize = 0;
+    while i < 18
+        decreases 18 - i
+    {
+        s.lanes[i / 8] ^= (init[i] as u64) << shift_of(i);
+        i += 1;
+    }
+    keccak::f1600(&mut s.lanes);
+    let protocol = b"Merlin v1.0";
+    begin_op(&mut s, FLAG_META_AD);
+    absorb(&mut s, &protocol, 0, 11);
+    let label = b"dom-sep";
+    let name = b"ed25519 batch verification";
+    append_message(&mut s, &label, &name, 0, 26);
+    s
+}
+
+// build_rng().finalize(ZeroRng): meta-AD "rng", then key 32 zero bytes.
+fn finalize_rng(s: &mut Strobe) {
+    let label = b"rng";
+    begin_op(&mut s, FLAG_META_AD);
+    absorb(&mut s, &label, 0, 3);
+    begin_op(&mut s, FLAG_KEY);
+    overwrite_zero(&mut s, 32);
+}
+
+// One 16-byte draw of the transcript RNG into out[at..at + 16]: meta-AD of
+// the length, then PRF.
+fn draw_weight(s: &mut Strobe, out: &mut [u8], at: usize) {
+    begin_op(&mut s, FLAG_META_AD);
+    absorb_length(&mut s, 16);
+    begin_op(&mut s, FLAG_PRF);
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        out[at + i] = squeeze_byte(&mut s);
+        i += 1;
+    }
+}
+
+fn bytes32_at(bytes: &[u8], at: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[i] = bytes[at + i];
+        i += 1;
+    }
+    out
+}
+
+fn put32(out: &mut [u8], at: usize, value: &[u8; 32]) {
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[at + i] = value[i];
+        i += 1;
+    }
+}
+
+fn message_start(ends: &[usize], i: usize) -> usize {
+    if i == 0 { 0 } else { ends[i - 1] }
+}
+
+// Entry i is the key keys[32 i], the signature signatures[64 i] and the
+// message messages[ends[i - 1]..ends[i]] (from 0 for the first entry).
+fn batch_shape(
+    keys: &[u8],
+    signatures: &[u8],
+    messages: &[u8],
+    ends: &[usize],
+    lo: usize,
+    hi: usize,
+) -> bool {
+    if lo >= hi || keys.len() / 32 < hi || signatures.len() / 64 < hi || ends.len() < hi {
+        return false;
+    }
+    let mut previous = message_start(&ends, lo);
+    let mut i = lo;
+    while i < hi
+        decreases hi - i
+    {
+        if ends[i] < previous {
+            return false;
+        }
+        previous = ends[i];
+        i += 1;
+    }
+    previous <= messages.len()
+}
+
+fn entry_challenge(
+    keys: &[u8],
+    signatures: &[u8],
+    messages: &[u8],
+    ends: &[usize],
+    i: usize,
+) -> [u8; 64] {
+    let r = bytes32_at(&signatures, 64 * i);
+    let key = bytes32_at(&keys, 32 * i);
+    challenge(&r, &key, &messages, message_start(&ends, i), ends[i])
+}
+
+// The first weight of a one-entry transcript (iroha_crypto's singleton_weight).
+fn singleton_weight(hram: &[u8; 64], s: &[u8; 32]) -> [u8; 16] {
+    let mut transcript = batch_transcript();
+    let hram_label = b"hram";
+    let s_label = b"sig.s";
+    append_message(&mut transcript, &hram_label, &hram, 0, 64);
+    append_message(&mut transcript, &s_label, &s, 0, 32);
+    finalize_rng(&mut transcript);
+    let mut weight = [0u8; 16];
+    draw_weight(&mut transcript, &mut weight, 0);
+    weight
+}
+
+// verify_batch_singleton for entry i against the x stored at xs[32 slot].
+fn verify_one(
+    keys: &[u8],
+    xs: &[u8],
+    slot: usize,
+    signatures: &[u8],
+    messages: &[u8],
+    ends: &[usize],
+    i: usize,
+) -> bool {
+    if !edwards::point_matches_key(&keys, i, &xs, slot) {
+        return false;
+    }
+    let r = bytes32_at(&signatures, 64 * i);
+    let s = bytes32_at(&signatures, 64 * i + 32);
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    if r == identity || !edwards::is_canonical_scalar(&s) {
+        return false;
+    }
+    let digest = entry_challenge(&keys, &signatures, &messages, &ends, i);
+    let k = edwards::reduce_scalar(&digest);
+    if edwards::equation_with_point(&keys, i, &xs, slot, &r, &s, &k) {
+        return true;
+    }
+    // A zero weight would have cancelled the mismatch in the weighted equation.
+    singleton_weight(&digest, &s) == [0u8; 16] && edwards::is_prime_order_key(&r)
+}
+
+// Admit the keys of entries lo..hi into a local table and accumulate them.
+fn accumulate_admitting(
+    lo: usize,
+    hi: usize,
+    keys: &[u8],
+    signatures: &[u8],
+    zs: &[u8],
+    cas: &[u8],
+    b: &[u8; 32],
+    accumulator: &mut [u64; 20],
+) -> bool {
+    let mut xs = [0u8; 32768];
+    let mut i = lo;
+    while i < hi
+        decreases hi - i
+    {
+        let admitted = edwards::admit_point(&keys, i, &mut xs, i - lo);
+        if !admitted {
+            return false;
+        }
+        i += 1;
+    }
+    let ok = edwards::batch_accumulate(
+        lo,
+        hi,
+        &keys,
+        &xs,
+        lo,
+        &signatures,
+        &zs,
+        &cas,
+        &b,
+        &mut accumulator,
+    );
+    ok
+}
+
+// Two or more entries. With admit, keys are admitted group by group;
+// otherwise xs[32 (i - offset)] holds the x of key i from admit_key.
+fn verify_many(
+    keys: &[u8],
+    xs: &[u8],
+    offset: usize,
+    admit: bool,
+    signatures: &[u8],
+    messages: &[u8],
+    ends: &[usize],
+    lo: usize,
+    hi: usize,
+) -> bool {
+    let zero = [0u8; 32];
+    let minus_one = MINUS_ONE;
+    let hram = b"hram";
+    let sig_s = b"sig.s";
+    let mut transcript = batch_transcript();
+    // Reduced challenges of the first group; later groups hash again.
+    let mut ks = [0u8; 32768];
+    let mut i = lo;
+    while i < hi
+        decreases hi - i
+    {
+        if !admit && !edwards::point_matches_key(&keys, i, &xs, i - offset) {
+            return false;
+        }
+        let digest = entry_challenge(&keys, &signatures, &messages, &ends, i);
+        append_message(&mut transcript, &hram, &digest, 0, 64);
+        if i - lo < GROUP {
+            let k = edwards::reduce_scalar(&digest);
+            put32(&mut ks, 32 * (i - lo), &k);
+        }
+        i += 1;
+    }
+    i = lo;
+    while i < hi
+        decreases hi - i
+    {
+        append_message(&mut transcript, &sig_s, &signatures, 64 * i + 32, 64 * i + 64);
+        let s = bytes32_at(&signatures, 64 * i + 32);
+        if !edwards::is_canonical_scalar(&s) {
+            return false;
+        }
+        i += 1;
+    }
+    finalize_rng(&mut transcript);
+    let mut accumulator = edwards::batch_start();
+    let mut zs = [0u8; 16384];
+    let mut cas = [0u8; 32768];
+    let mut group = lo;
+    while group < hi
+        decreases hi - group
+    {
+        let end = if hi - group > GROUP { group + GROUP } else { hi };
+        let mut b_sum = [0u8; 32];
+        i = group;
+        while i < end
+            decreases end - i
+        {
+            let at = i - group;
+            draw_weight(&mut transcript, &mut zs, 16 * at);
+            let mut z = [0u8; 32];
+            let mut j: usize = 0;
+            while j < 16
+                decreases 16 - j
+            {
+                z[j] = zs[16 * at + j];
+                j += 1;
+            }
+            let k = if group == lo {
+                bytes32_at(&ks, 32 * at)
+            } else {
+                let digest = entry_challenge(&keys, &signatures, &messages, &ends, i);
+                edwards::reduce_scalar(&digest)
+            };
+            let ca = edwards::scalar_mul_add(&z, &k, &zero);
+            put32(&mut cas, 32 * at, &ca);
+            let s = bytes32_at(&signatures, 64 * i + 32);
+            b_sum = edwards::scalar_mul_add(&z, &s, &b_sum);
+            i += 1;
+        }
+        let b = edwards::scalar_mul_add(&minus_one, &b_sum, &zero);
+        let mut accumulated = false;
+        if admit {
+            accumulated = accumulate_admitting(
+                group,
+                end,
+                &keys,
+                &signatures,
+                &zs,
+                &cas,
+                &b,
+                &mut accumulator,
+            );
+        } else {
+            accumulated = edwards::batch_accumulate(
+                group,
+                end,
+                &keys,
+                &xs,
+                offset,
+                &signatures,
+                &zs,
+                &cas,
+                &b,
+                &mut accumulator,
+            );
+        }
+        if !accumulated {
+            return false;
+        }
+        group = end;
+    }
+    edwards::batch_is_identity(&accumulator)
+}
+
+pub fn admit_key(keys: &[u8], index: usize, xs: &mut [u8]) -> bool {
+    let admitted = edwards::admit_point(&keys, index, &mut xs, index);
+    admitted
+}
+
+pub fn verify_batch_admitted(
+    keys: &[u8],
+    xs: &[u8],
+    signatures: &[u8],
+    messages: &[u8],
+    ends: &[usize],
+    lo: usize,
+    hi: usize,
+) -> bool {
+    if !batch_shape(&keys, &signatures, &messages, &ends, lo, hi) || xs.len() / 32 < hi {
+        return false;
+    }
+    if hi - lo == 1 {
+        verify_one(&keys, &xs, lo, &signatures, &messages, &ends, lo)
+    } else {
+        verify_many(&keys, &xs, 0, false, &signatures, &messages, &ends, lo, hi)
+    }
+}
+
+// ed25519_first_bad_preparsed_deterministic: halve, left half first.
+fn first_bad_in(
+    keys: &[u8],
+    xs: &[u8],
+    signatures: &[u8],
+    messages: &[u8],
+    ends: &[usize],
+    lo: usize,
+    hi: usize,
+) -> usize
+    decreases hi - lo
+{
+    if lo >= hi || verify_batch_admitted(&keys, &xs, &signatures, &messages, &ends, lo, hi) {
+        return hi;
+    }
+    if hi - lo == 1 {
+        return lo;
+    }
+    let split = lo + (hi - lo) / 2;
+    let left = first_bad_in(&keys, &xs, &signatures, &messages, &ends, lo, split);
+    if left < split {
+        return left;
+    }
+    first_bad_in(&keys, &xs, &signatures, &messages, &ends, split, hi)
+}
+
+pub fn first_bad_admitted(
+    keys: &[u8],
+    xs: &[u8],
+    signatures: &[u8],
+    messages: &[u8],
+    ends: &[usize],
+    lo: usize,
+    hi: usize,
+) -> usize {
+    first_bad_in(&keys, &xs, &signatures, &messages, &ends, lo, hi)
+}
+
+pub fn verify_batch(
+    keys: &[u8],
+    signatures: &[u8],
+    messages: &[u8],
+    ends: &[usize],
+    lo: usize,
+    hi: usize,
+) -> bool {
+    if !batch_shape(&keys, &signatures, &messages, &ends, lo, hi) {
+        return false;
+    }
+    if hi - lo == 1 {
+        let mut x = [0u8; 32];
+        let admitted = edwards::admit_point(&keys, lo, &mut x, 0);
+        return admitted && verify_one(&keys, &x, 0, &signatures, &messages, &ends, lo);
+    }
+    verify_many(&keys, &keys, 0, true, &signatures, &messages, &ends, lo, hi)
+}
+
 // SHA-512 of R || A || M for RFC 8032 section 7.1, TEST 2.
 #[test]
 fn challenge_hashes_wire_order() {
@@ -317,4 +854,32 @@ fn message_range_requires_an_ordered_in_bounds_span() {
     let reversed = verify_prime_order_range(&key, &sig, &message, 2, 1);
     let outside = verify_prime_order_range(&key, &sig, &message, 0, 4);
     assert !reversed && !outside;
+}
+
+// iroha_crypto's singleton_weight_matches_dalek_transcript_vectors, as
+// little-endian bytes of the 128-bit weights.
+#[test]
+fn transcript_weights_match_dalek() {
+    let zero_hram = [0u8; 64];
+    let zero_s = [0u8; 32];
+    let mut counting = [0u8; 64];
+    let mut falling = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 64
+        decreases 64 - i
+    {
+        counting[i] = i as u8;
+        if i < 32 {
+            falling[i] = (31 - i) as u8;
+        }
+        i += 1;
+    }
+    let full = [255u8; 64];
+    let fives = [81u8; 32];
+    let first = singleton_weight(&zero_hram, &zero_s);
+    let second = singleton_weight(&counting, &falling);
+    let third = singleton_weight(&full, &fives);
+    assert first == [33, 143, 82, 133, 176, 240, 17, 192, 249, 213, 130, 180, 115, 75, 167, 23];
+    assert second == [83, 241, 116, 68, 20, 244, 105, 42, 92, 80, 188, 251, 185, 110, 122, 180];
+    assert third == [70, 169, 253, 75, 33, 22, 20, 247, 55, 100, 187, 166, 67, 135, 253, 192];
 }

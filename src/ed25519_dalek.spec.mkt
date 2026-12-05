@@ -29,3 +29,49 @@ pub fn verify_prime_order_range(
     start: usize,
     end: usize,
 ) -> bool;
+
+/// Admit the key at keys[32 index] by Iroha's rule (canonical, nonidentity,
+/// prime order) and store the canonical encoding of its x coordinate at
+/// xs[32 index] for the batch functions below.
+pub fn admit_key(keys: &[u8], index: usize, xs: &mut [u8]) -> bool;
+
+/// The Rust node's deterministic batch verdict for entries lo..hi, as
+/// iroha_crypto's ed25519_verify_batch_preparsed_deterministic computes it
+/// with an empty success cache. Entry i is the key keys[32 i], the 64-byte
+/// signature signatures[64 i] and the message messages[ends[i - 1]..ends[i]]
+/// (from 0 for entry 0). Every key in the range must have been admitted with
+/// admit_key into xs; an entry whose stored x does not decode its key fails.
+/// An empty or malformed range fails. Variable time: public inputs only.
+pub fn verify_batch_admitted(
+    keys: &[u8],
+    xs: &[u8],
+    signatures: &[u8],
+    messages: &[u8],
+    ends: &[usize],
+    lo: usize,
+    hi: usize,
+) -> bool;
+
+/// The lowest failing entry that iroha_crypto's first-bad bisection reports
+/// for lo..hi, or hi when the range verifies or is empty.
+pub fn first_bad_admitted(
+    keys: &[u8],
+    xs: &[u8],
+    signatures: &[u8],
+    messages: &[u8],
+    ends: &[usize],
+    lo: usize,
+    hi: usize,
+) -> usize;
+
+/// The verdict of iroha_crypto's ed25519_verify_batch_deterministic, which
+/// admits every key first: verify_batch_admitted after admit_key, and false
+/// if a key is not admitted.
+pub fn verify_batch(
+    keys: &[u8],
+    signatures: &[u8],
+    messages: &[u8],
+    ends: &[usize],
+    lo: usize,
+    hi: usize,
+) -> bool;

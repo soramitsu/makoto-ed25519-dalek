@@ -5,6 +5,7 @@ from hashlib import sha512
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -124,10 +125,111 @@ io = true
         return subprocess.check_output([root / "target/debug/ed_vectors"], text=True).splitlines()
 
 
+def batch_cases(sign, rejected):
+    """Batches for the node's batch verifier. sign(seed, message) returns key + signature."""
+    lengths = [0, 1, 63, 64, 65, 200, 32, 4096]
+    def entry(n, seed_tag="batch"):
+        seed = sha512(f"{seed_tag} {n}".encode()).digest()[:32]
+        message = bytes((i * 7 + n) % 256 for i in range(lengths[n % len(lengths)]))
+        return seed, message
+    requests = [entry(n) for n in range(1500)]
+    requests += [entry(0, "repeated")[0:1] + (bytes([n % 256, n // 256]),) for n in range(64)]
+    requests += [entry(n % 2, "alternating")[0:1] + (bytes([n % 256, n // 256, 1]),) for n in range(256)]
+    signed = sign(requests)
+    pool = [(row[:32], row[32:], msg) for (_, msg), row in zip(requests, signed)]
+    valid, repeated, alternating = pool[:1500], pool[1500:1564], pool[1564:]
+
+    def broken(item, kind, other):
+        key, sig, msg = item
+        if kind == "message":
+            return key, sig, msg + b"\0"
+        if kind == "s":
+            return key, sig[:32] + bytes([sig[32] ^ 1]) + sig[33:], msg
+        return key, other[1][:32] + sig[32:], msg  # another entry's R
+
+    yield "empty", []
+    for n in (1, 2, 3, 8, 64, 256, 1024, 1500):
+        batch = valid[:n]
+        yield f"valid {n}", batch
+        kinds = ("message", "s", "R") if n < 1500 else ("s",)
+        for where, at in (("first", 0), ("middle", n // 2), ("last", n - 1)):
+            for kind in kinds:
+                changed = list(batch)
+                changed[at] = broken(batch[at], kind, valid[(at + 1) % 1500])
+                yield f"{n} bad {kind} {where}", changed
+    base = valid[:40]
+    key_level = []
+    for name, item in rejected:
+        for at in (0, 17, 39):
+            changed = list(base)
+            changed[at] = item
+            yield f"40 with {name} at {at}", changed
+        if name in ("identity key", "small order key", "invalid point key",
+                    "noncanonical identity key", "mixed order"):
+            key_level.append(item)
+    every = list(base)
+    for i, (_, item) in enumerate(rejected):
+        every[2 * i + 1] = item
+    yield "40 with every rejected case", every
+    compacted = [item for item in every if item not in key_level]
+    yield "every rejected case without rejected keys", compacted
+    signature_level = [item for _, item in rejected if item not in key_level]
+    yield "only rejected signatures", signature_level
+    yield "repeated key 64", repeated
+    changed = list(repeated)
+    changed[31] = broken(repeated[31], "s", None)
+    yield "repeated key 64 bad middle", changed
+    yield "two alternating keys 256", alternating
+    yield "one entry repeated 8 times", [valid[5]] * 8
+    yield "one bad entry repeated 3 times", [broken(valid[5], "message", None)] * 3
+
+
+def batch_input(batch):
+    keys = b"".join(k for k, _, _ in batch)
+    sigs = b"".join(s for _, s, _ in batch)
+    ends, total = [], 0
+    for _, _, m in batch:
+        total += len(m)
+        ends.append(total)
+    body = b"".join(m for _, _, m in batch)
+    return keys, sigs, ends, body
+
+
+def batch_native(kamotsu, batches):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        (root / "src").mkdir()
+        dependency = os.path.relpath(HERE.parent, root)
+        (root / "Kamotsu.toml").write_text(f"""[package]
+name = "ed_batch"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[dependencies]
+ed25519_dalek = {{ path = "{dependency}" }}
+
+[capabilities]
+io = true
+""")
+        shutil.copy(HERE / "batch_main.mkt", root / "src/main.mkt")
+        subprocess.run([kamotsu, "--package", root, "build"], check=True)
+        packet = b""
+        for batch in batches:
+            keys, sigs, ends, body = batch_input(batch)
+            packet += struct.pack("<I", len(batch)) + keys + sigs
+            packet += b"".join(struct.pack("<I", e) for e in ends) + body
+        out = subprocess.run([root / "target/debug/ed_batch"], input=packet, capture_output=True, check=True)
+        return out.stdout.decode().splitlines()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kamotsu", default="kamotsu")
     parser.add_argument("--reference", type=Path, help="use an already built reference.rs binary")
+    parser.add_argument("--batch-only", action="store_true", help="run only the batch comparison")
     args = parser.parse_args()
     vectors = list(cases())
     lines = "".join(
@@ -146,11 +248,35 @@ def main():
     _, key, sig, _, _ = vectors[0]
     if signing[0][2] != key + sig:
         raise AssertionError("Rust output differs from RFC 8032 test 1")
-    makoto = native(shutil.which(args.kamotsu) or args.kamotsu, vectors, signing)
-    for (name, _, _, _, expected), a, b in zip(vectors, rust, makoto, strict=True):
-        if a != expected or b != expected:
-            raise SystemExit(f"{name}: expected {expected}, Rust {a}, Makoto {b}")
-    print(f"{len(vectors)} cases agree for both strict and prime-order verification; {len(signing)} full signatures and derived keys matched Rust")
+    kamotsu = shutil.which(args.kamotsu) or args.kamotsu
+    if not args.batch_only:
+        makoto = native(kamotsu, vectors, signing)
+        for (name, _, _, _, expected), a, b in zip(vectors, rust, makoto, strict=True):
+            if a != expected or b != expected:
+                raise SystemExit(f"{name}: expected {expected}, Rust {a}, Makoto {b}")
+        print(f"{len(vectors)} cases agree for both strict and prime-order verification; {len(signing)} full signatures and derived keys matched Rust")
+
+    def sign(requests):
+        lines = "".join(f"sign {seed.hex()} {msg.hex()}\n" for seed, msg in requests)
+        rows = subprocess.check_output(cmd, cwd=HERE, text=True, input=lines).splitlines()
+        return [bytes.fromhex(row) for row in rows]
+
+    rejected = [(name, (key, sig, msg)) for name, key, sig, msg, expected in vectors if expected != "11"]
+    named = list(batch_cases(sign, rejected))
+    lines = "".join(
+        "batch {} {} {} {}\n".format(keys.hex(), sigs.hex(), body.hex(), ",".join(map(str, ends)))
+        for keys, sigs, ends, body in (batch_input(batch) for _, batch in named))
+    rust = subprocess.check_output(cmd, cwd=HERE, text=True, input=lines).splitlines()
+    makoto = batch_native(kamotsu, [batch for _, batch in named])
+    entries = decisions = 0
+    for (name, batch), a, b in zip(named, rust, makoto, strict=True):
+        if a != b:
+            raise SystemExit(f"batch {name}: Rust {a}, Makoto {b}")
+        entries += len(batch)
+        decisions += a.split()[3].count("0") + a.split()[3].count("1")
+    accepted = sum(line.split()[0] == "1" for line in rust)
+    print(f"{len(named)} batches agree with the Rust node ({accepted} accepted, {len(named) - accepted} rejected; "
+          f"{entries} entries; {decisions} per-entry gossip decisions)")
 
 
 if __name__ == "__main__":

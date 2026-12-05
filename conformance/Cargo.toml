@@ -11,5 +11,6 @@ name = "reference"
 path = "reference.rs"
 
 [dependencies]
-ed25519-dalek = "=3.0.0"
+ed25519-dalek = { version = "=3.0.0", features = ["batch", "digest"] }
+strobe-rs = "=0.13.0"
 curve25519-dalek = "=5.0.0"

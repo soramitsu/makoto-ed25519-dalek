@@ -1,0 +1,180 @@
+// Batch verification oracle for compare.py. Each case on standard input is
+// n (u32 little-endian), n keys, n signatures, n message end offsets (u32),
+// then ends[n - 1] message bytes. Each output line is the same five fields
+// as reference.rs prints: the verdict of ed25519_dalek::verify_batch, the
+// verdict with admitted keys, the first bad entry ("n" for none), the
+// per-entry gossip decisions and the block decision. The last four are "-"
+// when a key is not admitted.
+const MAX: usize = 2000;
+const CHUNK: usize = 64;
+
+fn read_into(buf: &mut [u8], n: usize) -> bool
+    uses io
+{
+    let mut i: usize = 0;
+    while i < n && i < buf.len()
+        decreases n - i
+    {
+        let byte = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        buf[i] = byte;
+        i += 1;
+    }
+    i == n
+}
+
+fn read_u32() -> Option<usize>
+    uses io
+{
+    let mut word = [0u8; 4];
+    let got = read_into(&mut word, 4);
+    if !got {
+        return None;
+    }
+    let value = (word[0] as usize)
+        | ((word[1] as usize) << 8)
+        | ((word[2] as usize) << 16)
+        | ((word[3] as usize) << 24);
+    Some(value)
+}
+
+fn take(bytes: &[u8], at: usize, out: &mut [u8]) {
+    let mut i: usize = 0;
+    while i < out.len()
+        decreases out.len() - i
+    {
+        out[i] = bytes[at + i];
+        i += 1;
+    }
+}
+
+// The single verification at admission, for entries of a failed chunk.
+fn single(keys: &[u8], signatures: &[u8], messages: &[u8], ends: &[usize], i: usize) -> bool {
+    let mut key = [0u8; 32];
+    let mut signature = [0u8; 64];
+    take(&keys, 32 * i, &mut key);
+    take(&signatures, 64 * i, &mut signature);
+    let start = if i == 0 { 0 } else { ends[i - 1] };
+    ed25519_dalek::verify_prime_order_range(&key, &signature, &messages, start, ends[i])
+}
+
+fn serve(signatures: &mut [u8], messages: &mut [u8]) -> u8
+    uses io
+{
+    let mut keys = [0u8; 64000];
+    let mut xs = [0u8; 64000];
+    let mut ends = [0usize; 2000];
+    let mut budget: u64 = 1000000;
+    while budget > 0
+        decreases budget
+    {
+        let n = match read_u32() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        if n > MAX {
+            return 2;
+        }
+        let got_keys = read_into(&mut keys, 32 * n);
+        let got_signatures = read_into(&mut signatures, 64 * n);
+        if !got_keys || !got_signatures {
+            return 3;
+        }
+        let mut i: usize = 0;
+        while i < n
+            decreases n - i
+        {
+            ends[i] = match read_u32() {
+                Some(v) => v,
+                None => {
+                    return 3;
+                }
+            };
+            i += 1;
+        }
+        let length = if n == 0 { 0 } else { ends[n - 1] };
+        if length > messages.len() {
+            return 2;
+        }
+        let got_messages = read_into(&mut messages, length);
+        if !got_messages {
+            return 3;
+        }
+        let raw = ed25519_dalek::verify_batch(&keys, &signatures, &messages, &ends, 0, n);
+        print_uint(if raw { 1 } else { 0 });
+        let mut all_admitted = true;
+        i = 0;
+        while i < n
+            decreases n - i
+        {
+            let admitted = ed25519_dalek::admit_key(&keys, i, &mut xs);
+            if !admitted {
+                all_admitted = false;
+            }
+            i += 1;
+        }
+        if !all_admitted {
+            print_str(" - - - -");
+        } else {
+            let verdict = ed25519_dalek::verify_batch_admitted(&keys, &xs, &signatures, &messages, &ends, 0, n);
+            print_str(" ");
+            print_uint(if verdict { 1 } else { 0 });
+            let bad = ed25519_dalek::first_bad_admitted(&keys, &xs, &signatures, &messages, &ends, 0, n);
+            print_str(" ");
+            if bad == n {
+                print_str("n");
+            } else {
+                print_uint(bad as u64);
+            }
+            print_str(" ");
+            if n == 0 {
+                print_str("-");
+            }
+            let mut block = true;
+            let mut start: usize = 0;
+            while start < n
+                decreases n - start
+            {
+                let end = if n - start > CHUNK { start + CHUNK } else { n };
+                let chunk = ed25519_dalek::verify_batch_admitted(&keys, &xs, &signatures, &messages, &ends, start, end);
+                if !chunk {
+                    block = false;
+                }
+                let mut first = end;
+                if !chunk {
+                    first = ed25519_dalek::first_bad_admitted(&keys, &xs, &signatures, &messages, &ends, start, end);
+                    if first == end {
+                        first = start;
+                    }
+                }
+                i = start;
+                while i < end
+                    decreases end - i
+                {
+                    let ok = chunk || (i != first && single(&keys, &signatures, &messages, &ends, i));
+                    print_uint(if ok { 1 } else { 0 });
+                    i += 1;
+                }
+                start = end;
+            }
+            print_str(" ");
+            print_uint(if block { 1 } else { 0 });
+        }
+        println();
+        budget -= 1;
+    }
+    0
+}
+
+fn main() -> u8
+    uses io
+{
+    let status = serve(&mut scratch_bytes(128000), &mut scratch_bytes(4194304));
+    status
+}
