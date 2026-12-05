@@ -19,7 +19,9 @@ slice, in that order, and return a boolean.
   subgroup. For such a key A, both terms of `[s]B − [k]A` belong to that
   subgroup. Strict verification checks that R equals this point, uses its
   canonical encoding and excludes the identity. This proves subgroup
-  membership of R without a second subgroup multiplication.
+  membership of R without a second subgroup multiplication. The function
+  calls `edwards::verify_prime_order`, which decodes the key once for both
+  admission and the equation and never decodes R.
 
 ## Signing
 

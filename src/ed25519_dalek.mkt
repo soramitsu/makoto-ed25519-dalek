@@ -17,7 +17,9 @@ fn challenge(r: &[u8; 32], key: &[u8; 32], message: &[u8], start: usize, end: us
             let remaining = end - at;
             let n = if remaining < 128 { remaining } else { 128usize };
             let mut i: usize = 0;
-            while i < n decreases n - i {
+            while i < n
+                decreases n - i
+            {
                 block[i] = message[at + i];
                 i += 1;
             }
@@ -107,16 +109,31 @@ pub fn verify_prime_order(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) 
     verify_prime_order_prefix(&key, &signature, &message, message.len())
 }
 
-pub fn verify_prime_order_prefix(key: &[u8; 32], signature: &[u8; 64], message: &[u8], used: usize) -> bool {
+pub fn verify_prime_order_prefix(
+    key: &[u8; 32],
+    signature: &[u8; 64],
+    message: &[u8],
+    used: usize,
+) -> bool {
     verify_prime_order_range(&key, &signature, &message, 0, used)
 }
 
-pub fn verify_prime_order_range(key: &[u8; 32], signature: &[u8; 64], message: &[u8], start: usize, end: usize) -> bool {
-    if start > end || end > message.len() || !edwards::is_prime_order_key(&key) { return false; }
-    // The strict equation against a prime-order A also binds R to the prime subgroup.
+pub fn verify_prime_order_range(
+    key: &[u8; 32],
+    signature: &[u8; 64],
+    message: &[u8],
+    start: usize,
+    end: usize,
+) -> bool {
+    if start > end || end > message.len() {
+        return false;
+    }
+    // Admission and the equation share one decoding of A; against a prime-order
+    // A the equation also binds R to the prime subgroup, so R is compared by its
+    // canonical encoding and never decoded.
     let sig = ed25519::from_bytes(&signature);
     let digest = challenge(&sig.r, &key, &message, start, end);
-    edwards::verify_equation(&key, &sig.r, &sig.s, &digest)
+    edwards::verify_prime_order(&key, &sig.r, &sig.s, &digest)
 }
 
 // SHA-512 of R || A || M for RFC 8032 section 7.1, TEST 2.
