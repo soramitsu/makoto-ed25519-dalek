@@ -1,0 +1,132 @@
+// Signing oracle for compare.py. Each case on standard input is a seed (32
+// bytes), the signed length (u32 little-endian), that many message bytes, then
+// the expected bytes: the clamped SHA-512 of the seed (64, from compare.py),
+// then the public key (32) and signature (64) Rust's ed25519-dalek produced.
+// The message goes at the start of an 8192-byte buffer that still holds
+// earlier messages after it, and the APIs sign the prefix of that length. A
+// length over 8192 has no message and all-zero Rust bytes: both signing calls
+// must refuse it and leave the output buffer untouched. Each output line has
+// one digit per check, 1 when it holds: public_key, sign, the secret half of
+// expand_seed, its public half, and sign_expanded.
+fn read_into(buf: &mut [u8], n: usize) -> bool
+    uses io
+{
+    let mut i: usize = 0;
+    while i < n && i < buf.len()
+        decreases n - i
+    {
+        let byte = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        buf[i] = byte;
+        i += 1;
+    }
+    i == n
+}
+
+fn read_u32() -> Option<usize>
+    uses io
+{
+    let mut word = [0u8; 4];
+    let got = read_into(&mut word, 4);
+    if !got {
+        return None;
+    }
+    let value = (word[0] as usize)
+        | ((word[1] as usize) << 8)
+        | ((word[2] as usize) << 16)
+        | ((word[3] as usize) << 24);
+    Some(value)
+}
+
+fn digit(ok: bool)
+    uses io
+{
+    print_uint(if ok { 1 } else { 0 });
+}
+
+fn equal_at(a: &[u8], at: usize, b: &[u8], n: usize) -> bool {
+    let mut same = true;
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        if a[at + i] != b[i] {
+            same = false;
+        }
+        i += 1;
+    }
+    same
+}
+
+// out was filled with the marker 0xa5 before the call.
+fn signed_as_expected(ok: bool, refused: bool, out: &[u8; 64], signature: &[u8; 64]) -> bool {
+    let marker = [165u8; 64];
+    if refused {
+        return !ok && out == marker;
+    }
+    ok && out == signature
+}
+
+fn serve(message: &mut [u8]) -> u8
+    uses io
+{
+    let mut budget: u64 = 1000000;
+    while budget > 0
+        decreases budget
+    {
+        let mut seed = [0u8; 32];
+        let got_seed = read_into(&mut seed, 32);
+        if !got_seed {
+            return 0;
+        }
+        let used = match read_u32() {
+            Some(v) => v,
+            None => {
+                return 3;
+            }
+        };
+        let refused = used > message.len();
+        let mut got_message = true;
+        if !refused {
+            got_message = read_into(&mut message, used);
+        }
+        let mut secret = [0u8; 64];
+        let mut key = [0u8; 32];
+        let mut signature = [0u8; 64];
+        let got_secret = read_into(&mut secret, 64);
+        let got_key = read_into(&mut key, 32);
+        let got_signature = read_into(&mut signature, 64);
+        if !got_message || !got_secret || !got_key || !got_signature {
+            return 3;
+        }
+        let public = ed25519_dalek::public_key(&seed);
+        if refused {
+            digit(true);
+        } else {
+            digit(public == key);
+        }
+        let mut out = [165u8; 64];
+        let ok = ed25519_dalek::sign(&seed, &message, used, &mut out);
+        digit(signed_as_expected(ok, refused, &out, &signature));
+        let expanded = ed25519_dalek::expand_seed(&seed);
+        digit(refused || equal_at(&expanded, 0, &secret, 64));
+        digit(refused || equal_at(&expanded, 64, &key, 32));
+        let mut out_expanded = [165u8; 64];
+        let ok_expanded = ed25519_dalek::sign_expanded(&expanded, &message, used, &mut out_expanded);
+        digit(signed_as_expected(ok_expanded, refused, &out_expanded, &signature));
+        println();
+        budget -= 1;
+    }
+    0
+}
+
+fn main() -> u8
+    uses io
+{
+    let status = serve(&mut scratch_bytes(8192));
+    status
+}

@@ -25,9 +25,13 @@ slice, in that order, and return a boolean.
 
 ## Signing
 
-`public_key(seed)` derives the verification key from a 32-byte Ed25519 seed. `sign(seed, message, used, out)` produces the deterministic 64-byte ordinary Ed25519 signature over the first `used` bytes of the message. An invalid extent preserves the output. Public keys are derived from the same seed for signing. The Rust comparison checks complete signatures and public keys across SHA-512 padding boundaries, including RFC 8032 test 1.
+`public_key(seed)` derives the verification key from a 32-byte Ed25519 seed. `sign(seed, message, used, out)` produces the deterministic 64-byte ordinary Ed25519 signature over the first `used` bytes of the message. An invalid extent preserves the output. Public keys are derived from the same seed for signing; `sign` computes the key and nonce points together, sharing one inversion.
 
-The verifier uses variable-time arithmetic on public inputs. The signing path uses fixed scalar schedules and mask-based selections in the Makoto source. Generated code timing and erasure of compiler-generated copies of secrets have not undergone independent review.
+A long-lived signer can expand the seed once: `expand_seed(seed)` returns 96 bytes, the clamped secret scalar, the nonce prefix (the two halves of SHA-512 of the seed, secret) and the public key. `sign_expanded(key, message, used, out)` then signs with one fixed-base multiplication and no seed hash; its signature equals `sign` with the same seed. The stored public key is trusted, as in the signer's own key store.
+
+The Rust comparison checks complete signatures and public keys across SHA-512 padding boundaries, including RFC 8032 test 1, from the seed and from `expand_seed`. It then signs random messages of 0, 1, 63, 64, 65 and 4096 bytes under 210 fresh random seeds (1260 signatures; `--signing-seed` replays a run) and requires `sign`, `sign_expanded`, both halves of `expand_seed` and `public_key` to equal Rust's ed25519-dalek bytes exactly, and over-long prefixes to be refused with the output untouched.
+
+The verifier uses variable-time arithmetic on public inputs. The signing path uses fixed scalar schedules, mask-based selections and a fixed-count divsteps inversion in the Makoto source. Generated code timing and erasure of compiler-generated copies of secrets have not undergone independent review.
 
 ## Batch verification
 

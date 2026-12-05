@@ -13,6 +13,18 @@ pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) ->
     ensures result <==> used <= message.len()
     ensures !result ==> out == old(out);
 
+/// The expanded signing key of a seed, as a long-lived signer keeps it: the
+/// clamped secret scalar, the 32-byte nonce prefix and the public key, in that
+/// order. The first 64 bytes are secret.
+pub fn expand_seed(seed: &[u8; 32]) -> [u8; 96];
+
+/// Sign exactly the message prefix with a key from expand_seed; the signature
+/// equals sign with the seed it was expanded from. The stored public key is
+/// trusted, as in the signer's own key store.
+pub fn sign_expanded(key: &[u8; 96], message: &[u8], used: usize, out: &mut [u8; 64]) -> bool
+    ensures result <==> used <= message.len()
+    ensures !result ==> out == old(out);
+
 /// Apply Iroha's prime-order verification to exactly the initialized prefix of a message.
 pub fn verify_prime_order_prefix(
     key: &[u8; 32],

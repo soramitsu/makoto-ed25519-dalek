@@ -71,21 +71,41 @@ pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) ->
     let h = expanded(&seed);
     let a = half(&h, 0);
     let prefix = half(&h, 32);
+    let r = nonce_scalar(&prefix, &message, used);
+    // The key A = [a]B and the nonce point R = [r]B share one inversion.
+    let points = edwards::basepoint_bytes_pair(&a, &r);
+    let key = half(&points, 0);
+    let encoded = half(&points, 32);
+    finish_signature(&a, &r, &encoded, &key, &message, used, &mut out);
+    true
+}
+
+// r = SHA-512(prefix || message[..used]) reduced modulo L.
+fn nonce_scalar(prefix: &[u8; 32], message: &[u8], used: usize) -> [u8; 32] {
     let mut nonce = sha512::new(Algorithm::Sha512);
     sha512::update(&mut nonce, &prefix);
     let n = sha512::update_prefix(&mut nonce, &message, used);
     let mut wide = [0u8; 64];
     let hashed = sha512::finalize(&nonce, &mut wide);
     assert n && hashed;
-    let r = edwards::reduce_scalar(&wide);
-    // The key A = [a]B and the nonce point R = [r]B share one inversion.
-    let points = edwards::basepoint_bytes_pair(&a, &r);
-    let key = half(&points, 0);
-    let encoded = half(&points, 32);
+    edwards::reduce_scalar(&wide)
+}
+
+// out = R || (k a + r) with k = SHA-512(R || A || message[..used]) modulo L.
+fn finish_signature(
+    a: &[u8; 32],
+    r: &[u8; 32],
+    encoded: &[u8; 32],
+    key: &[u8; 32],
+    message: &[u8],
+    used: usize,
+    out: &mut [u8; 64],
+) {
     let mut ctx = sha512::new(Algorithm::Sha512);
     sha512::update(&mut ctx, &encoded);
     sha512::update(&mut ctx, &key);
     let k = sha512::update_prefix(&mut ctx, &message, used);
+    let mut wide = [0u8; 64];
     let final_hash = sha512::finalize(&ctx, &mut wide);
     assert k && final_hash;
     let challenge_scalar = edwards::reduce_scalar(&wide);
@@ -98,6 +118,48 @@ pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) ->
         out[i + 32] = response[i];
         i += 1;
     }
+}
+
+pub fn expand_seed(seed: &[u8; 32]) -> [u8; 96] {
+    let h = expanded(&seed);
+    let a = half(&h, 0);
+    let key = edwards::basepoint_bytes(&a);
+    let mut out = [0u8; 96];
+    let mut i: usize = 0;
+    while i < 64
+        decreases 64 - i
+    {
+        out[i] = h[i];
+        i += 1;
+    }
+    while i < 96
+        decreases 96 - i
+    {
+        out[i] = key[i - 64];
+        i += 1;
+    }
+    out
+}
+
+pub fn sign_expanded(key: &[u8; 96], message: &[u8], used: usize, out: &mut [u8; 64]) -> bool {
+    if used > message.len() {
+        return false;
+    }
+    let mut a = [0u8; 32];
+    let mut prefix = [0u8; 32];
+    let mut public = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        a[i] = key[i];
+        prefix[i] = key[i + 32];
+        public[i] = key[i + 64];
+        i += 1;
+    }
+    let r = nonce_scalar(&prefix, &message, used);
+    let encoded = edwards::basepoint_bytes(&r);
+    finish_signature(&a, &r, &encoded, &public, &message, used, &mut out);
     true
 }
 
@@ -835,6 +897,34 @@ fn invalid_signing_extent_preserves_output() {
     let invalid = sign(&seed, &message, 5, &mut out);
     let original = [42u8; 64];
     assert !invalid && out == original;
+}
+
+// A key from expand_seed signs exactly as its seed, carries the seed's public
+// key, and refuses an over-long prefix without touching the output.
+#[test]
+fn expanded_key_signs_as_its_seed() {
+    let seed = [7u8; 32];
+    let message = [3u8, 1, 4, 1, 5, 9, 2, 6];
+    let key = expand_seed(&seed);
+    let public = public_key(&seed);
+    let mut stored = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        stored[i] = key[64 + i];
+        i += 1;
+    }
+    let mut from_seed = [0u8; 64];
+    let mut from_key = [1u8; 64];
+    let seeded = sign(&seed, &message, 5, &mut from_seed);
+    let expanded = sign_expanded(&key, &message, 5, &mut from_key);
+    let mut refused = [42u8; 64];
+    let too_long = sign_expanded(&key, &message, 9, &mut refused);
+    let original = [42u8; 64];
+    let verified = verify_prime_order_prefix(&public, &from_key, &message, 5);
+    assert seeded && expanded && from_key == from_seed && stored == public;
+    assert !too_long && refused == original && verified;
 }
 
 #[test]

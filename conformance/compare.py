@@ -4,6 +4,7 @@ import argparse
 from hashlib import sha512
 import os
 from pathlib import Path
+import random
 import shutil
 import struct
 import subprocess
@@ -118,7 +119,11 @@ io = true
             source += [f"let got{i} = ed25519_dalek::public_key(&seed{i});",
                        f"let mut out{i} = [0u8; 64];",
                        f"let ok{i} = ed25519_dalek::sign(&seed{i}, &body{i}, {len(msg)}, &mut out{i});",
-                       f"if !ok{i} || got{i} != pk{i} || out{i} != expected{i} {{ return 1; }}"]
+                       f"if !ok{i} || got{i} != pk{i} || out{i} != expected{i} {{ return 1; }}",
+                       f"let expanded{i} = ed25519_dalek::expand_seed(&seed{i});",
+                       f"let mut outx{i} = [0u8; 64];",
+                       f"let okx{i} = ed25519_dalek::sign_expanded(&expanded{i}, &body{i}, {len(msg)}, &mut outx{i});",
+                       f"if !okx{i} || outx{i} != expected{i} {{ return 1; }}"]
         source.append("0\n}")
         (root / "src/main.mkt").write_text("\n".join(source))
         subprocess.run([kamotsu, "--package", root, "build"], check=True)
@@ -195,13 +200,14 @@ def batch_input(batch):
     return keys, sigs, ends, body
 
 
-def batch_native(kamotsu, batches):
+def oracle(kamotsu, main_file, name, packet):
+    """Build a conformance/*.mkt oracle against this package and feed it packet."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         (root / "src").mkdir()
         dependency = os.path.relpath(HERE.parent, root)
         (root / "Kamotsu.toml").write_text(f"""[package]
-name = "ed_batch"
+name = "{name}"
 version = "0.1.0"
 edition = "2027"
 
@@ -214,15 +220,50 @@ ed25519_dalek = {{ path = "{dependency}" }}
 [capabilities]
 io = true
 """)
-        shutil.copy(HERE / "batch_main.mkt", root / "src/main.mkt")
+        shutil.copy(HERE / main_file, root / "src/main.mkt")
         subprocess.run([kamotsu, "--package", root, "build"], check=True)
-        packet = b""
-        for batch in batches:
-            keys, sigs, ends, body = batch_input(batch)
-            packet += struct.pack("<I", len(batch)) + keys + sigs
-            packet += b"".join(struct.pack("<I", e) for e in ends) + body
-        out = subprocess.run([root / "target/debug/ed_batch"], input=packet, capture_output=True, check=True)
+        out = subprocess.run([root / "target/debug" / name], input=packet, capture_output=True, check=True)
         return out.stdout.decode().splitlines()
+
+
+def batch_native(kamotsu, batches):
+    packet = b""
+    for batch in batches:
+        keys, sigs, ends, body = batch_input(batch)
+        packet += struct.pack("<I", len(batch)) + keys + sigs
+        packet += b"".join(struct.pack("<I", e) for e in ends) + body
+    return oracle(kamotsu, "batch_main.mkt", "ed_batch", packet)
+
+
+SIGNING_LENGTHS = (0, 1, 63, 64, 65, 4096)
+REFUSED_LENGTHS = (8193, 65536)  # over sign_main.mkt's 8192-byte buffer
+
+
+def random_signing(sign, kamotsu, seed, count):
+    """count random seeds, each signing a random message of every SIGNING_LENGTHS
+    length; sign, sign_expanded, expand_seed and public_key must reproduce
+    Rust's ed25519-dalek bytes exactly."""
+    rng = random.Random(seed)
+    requests = [(rng.randbytes(32), rng.randbytes(n)) for _ in range(count) for n in SIGNING_LENGTHS]
+    signed = sign(requests)
+    packet = b""
+    for (secret_seed, message), row in zip(requests, signed, strict=True):
+        h = bytearray(sha512(secret_seed).digest())
+        h[0] &= 248
+        h[31] = (h[31] & 63) | 64
+        packet += secret_seed + struct.pack("<I", len(message)) + message + bytes(h) + row
+    for n in REFUSED_LENGTHS:
+        packet += rng.randbytes(32) + struct.pack("<I", n) + bytes(160)
+    makoto = oracle(kamotsu, "sign_main.mkt", "ed_sign", packet)
+    if len(makoto) != len(requests) + len(REFUSED_LENGTHS):
+        raise SystemExit(f"signing oracle answered {len(makoto)} of {len(requests) + len(REFUSED_LENGTHS)} cases")
+    checks = ("public_key", "sign", "expand_seed secret", "expand_seed public key", "sign_expanded")
+    for n, line in enumerate(makoto):
+        if line != "11111":
+            what = [c for c, d in zip(checks, line) if d != "1"]
+            case = f"seed {requests[n][0].hex()} length {len(requests[n][1])}" if n < len(requests) else "refused length"
+            raise SystemExit(f"signing {case}: {', '.join(what)} differ from Rust (random seed {seed})")
+    return len(requests)
 
 
 def main():
@@ -230,6 +271,8 @@ def main():
     parser.add_argument("--kamotsu", default="kamotsu")
     parser.add_argument("--reference", type=Path, help="use an already built reference.rs binary")
     parser.add_argument("--batch-only", action="store_true", help="run only the batch comparison")
+    parser.add_argument("--signing-seed", type=int, help="replay the random signing cases of an earlier run")
+    parser.add_argument("--signing-count", type=int, default=210, help="random signing seeds (default 210)")
     args = parser.parse_args()
     vectors = list(cases())
     lines = "".join(
@@ -254,12 +297,19 @@ def main():
         for (name, _, _, _, expected), a, b in zip(vectors, rust, makoto, strict=True):
             if a != expected or b != expected:
                 raise SystemExit(f"{name}: expected {expected}, Rust {a}, Makoto {b}")
-        print(f"{len(vectors)} cases agree for both strict and prime-order verification; {len(signing)} full signatures and derived keys matched Rust")
+        print(f"{len(vectors)} cases agree for both strict and prime-order verification; {len(signing)} full signatures (from the seed and from expand_seed) and derived keys matched Rust")
 
     def sign(requests):
         lines = "".join(f"sign {seed.hex()} {msg.hex()}\n" for seed, msg in requests)
         rows = subprocess.check_output(cmd, cwd=HERE, text=True, input=lines).splitlines()
         return [bytes.fromhex(row) for row in rows]
+
+    if not args.batch_only:
+        seed = args.signing_seed if args.signing_seed is not None else int.from_bytes(os.urandom(8), "little")
+        count = random_signing(sign, kamotsu, seed, args.signing_count)
+        print(f"{count} random signatures ({args.signing_count} seeds x lengths {list(SIGNING_LENGTHS)}; random seed {seed}): "
+              f"sign, sign_expanded, expand_seed and public_key matched Rust byte for byte; "
+              f"{len(REFUSED_LENGTHS)} over-long prefixes refused with the output untouched")
 
     rejected = [(name, (key, sig, msg)) for name, key, sig, msg, expected in vectors if expected != "11"]
     named = list(batch_cases(sign, rejected))
