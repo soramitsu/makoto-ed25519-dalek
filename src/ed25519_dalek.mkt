@@ -71,7 +71,6 @@ pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) ->
     let h = expanded(&seed);
     let a = half(&h, 0);
     let prefix = half(&h, 32);
-    let key = edwards::basepoint_bytes(&a);
     let mut nonce = sha512::new(Algorithm::Sha512);
     sha512::update(&mut nonce, &prefix);
     let n = sha512::update_prefix(&mut nonce, &message, used);
@@ -79,7 +78,10 @@ pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) ->
     let hashed = sha512::finalize(&nonce, &mut wide);
     assert n && hashed;
     let r = edwards::reduce_scalar(&wide);
-    let encoded = edwards::basepoint_bytes(&r);
+    // The key A = [a]B and the nonce point R = [r]B share one inversion.
+    let points = edwards::basepoint_bytes_pair(&a, &r);
+    let key = half(&points, 0);
+    let encoded = half(&points, 32);
     let mut ctx = sha512::new(Algorithm::Sha512);
     sha512::update(&mut ctx, &encoded);
     sha512::update(&mut ctx, &key);
