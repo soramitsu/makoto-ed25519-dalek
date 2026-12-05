@@ -14,7 +14,18 @@ pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) ->
     ensures !result ==> out == old(out);
 
 /// Apply Iroha's prime-order verification to exactly the initialized prefix of a message.
-pub fn verify_prime_order_prefix(key: &[u8; 32], signature: &[u8; 64], message: &[u8], used: usize) -> bool;
+pub fn verify_prime_order_prefix(
+    key: &[u8; 32],
+    signature: &[u8; 64],
+    message: &[u8],
+    used: usize,
+) -> bool;
 
 /// Verify a prime-order signature over only message[start..end] in the original buffer.
-pub fn verify_prime_order_range(key: &[u8; 32], signature: &[u8; 64], message: &[u8], start: usize, end: usize) -> bool;
+pub fn verify_prime_order_range(
+    key: &[u8; 32],
+    signature: &[u8; 64],
+    message: &[u8],
+    start: usize,
+    end: usize,
+) -> bool;
