@@ -1,12 +1,15 @@
 /// Ordinary Ed25519 with the single-signature checks of Dalek verify_strict.
 /// Only use this variable-time function on public inputs.
-pub fn verify_strict(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool;
+pub fn verify_strict(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool
+    ensures result ==> signature[63] <= 16;
 
 /// Iroha admission additionally requires a canonical, nonidentity, prime-order key.
-pub fn verify_prime_order(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool;
+pub fn verify_prime_order(key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool
+    ensures result ==> edwards::canonical_encoding(key) && signature[63] <= 16;
 
 /// Derive an RFC 8032 Ed25519 verification key from the original 32-byte seed.
-pub fn public_key(seed: &[u8; 32]) -> [u8; 32];
+pub fn public_key(seed: &[u8; 32]) -> [u8; 32]
+    ensures edwards::canonical_encoding(result);
 
 /// Sign exactly the message prefix with ordinary deterministic Ed25519.
 pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) -> bool
@@ -14,7 +17,158 @@ pub fn sign(seed: &[u8; 32], message: &[u8], used: usize, out: &mut [u8; 64]) ->
     ensures !result ==> out == old(out);
 
 /// Apply Iroha's prime-order verification to exactly the initialized prefix of a message.
-pub fn verify_prime_order_prefix(key: &[u8; 32], signature: &[u8; 64], message: &[u8], used: usize) -> bool;
+pub fn verify_prime_order_prefix(key: &[u8; 32], signature: &[u8; 64], message: &[u8], used: usize) -> bool
+    ensures result ==> used <= message.len() && edwards::canonical_encoding(key) && signature[63] <= 16;
 
 /// Verify a prime-order signature over only message[start..end] in the original buffer.
-pub fn verify_prime_order_range(key: &[u8; 32], signature: &[u8; 64], message: &[u8], start: usize, end: usize) -> bool;
+pub fn verify_prime_order_range(key: &[u8; 32], signature: &[u8; 64], message: &[u8], start: usize, end: usize) -> bool
+    ensures result ==> start <= end && end <= message.len()
+        && edwards::canonical_encoding(key) && signature[63] <= 16;
+
+/// p = 2^255 - 19.
+pub spec fn field_prime() -> int {
+    57896044618658097711785492504343953926634992332820282019728792003956564819949
+}
+
+/// The twisted Edwards constant d = -121665/121666 modulo p.
+pub spec fn edwards_d() -> int {
+    37095705934669439343138083508754565189542113879843219016388785533085940283555
+}
+
+/// The y-coordinate a compressed point names: the low 255 bits of `b` read little-endian (bit
+/// 255, the sign of x, is ignored), reduced modulo p. curve25519-dalek 4
+/// `FieldElement::from_bytes` masks bit 255 and does not refuse a value in [p, 2^255).
+pub spec fn encoded_y(b: [u8; 32]) -> int {
+    (b[0] + 256 * (b[1] + 256 * (b[2] + 256 * (b[3] + 256 * (b[4] + 256 * (b[5] + 256 * (b[6] +
+        256 * (b[7] + 256 * (b[8] + 256 * (b[9] + 256 * (b[10] + 256 * (b[11] + 256 * (b[12] + 256
+        * (b[13] + 256 * (b[14] + 256 * (b[15] + 256 * (b[16] + 256 * (b[17] + 256 * (b[18] + 256 *
+        (b[19] + 256 * (b[20] + 256 * (b[21] + 256 * (b[22] + 256 * (b[23] + 256 * (b[24] + 256 *
+        (b[25] + 256 * (b[26] + 256 * (b[27] + 256 * (b[28] + 256 * (b[29] + 256 * (b[30] + 256 *
+        (b[31] % 128))))))))))))))))))))))))))))))))
+        % field_prime()
+}
+
+/// curve25519-dalek 4 `CompressedEdwardsY::decompress` succeeds, which is when ed25519-dalek 2
+/// `VerifyingKey::from_bytes` returns Ok: some x has (d y^2 + 1) x^2 = y^2 - 1 modulo p, that
+/// is, (y^2 - 1)/(d y^2 + 1) has a square root. Neither the sign bit (x = 0 with the sign bit
+/// set is accepted) nor the order of the point matters.
+pub spec fn decompresses(b: [u8; 32]) -> bool {
+    exists |x: int| 0 <= x && x < field_prime()
+        && ((edwards_d() * encoded_y(b) * encoded_y(b) + 1) * x * x - (encoded_y(b) * encoded_y(b) - 1))
+            % field_prime() == 0
+}
+
+/// y = 0 or y = 1, with either sign bit: b[0] is 0 or 1, bytes 1 to 30 are 0 and byte 31 is 0
+/// or 128.
+pub spec fn y_zero_or_one_encoding(b: [u8; 32]) -> bool {
+    b[0] <= 1 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0 && b[6] == 0 &&
+        b[7] == 0 && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 && b[12] == 0 &&
+        b[13] == 0 && b[14] == 0 && b[15] == 0 && b[16] == 0 && b[17] == 0 && b[18] == 0 &&
+        b[19] == 0 && b[20] == 0 && b[21] == 0 && b[22] == 0 && b[23] == 0 && b[24] == 0 &&
+        b[25] == 0 && b[26] == 0 && b[27] == 0 && b[28] == 0 && b[29] == 0 && b[30] == 0 &&
+        (b[31] == 0 || b[31] == 128)
+}
+
+/// y = p - 1, p or p + 1 (b[0] = 236, 237 or 238, bytes 1 to 30 all 255, low seven bits of
+/// byte 31 all ones), with either sign bit. p and p + 1 are non-canonical aliases of 0 and 1.
+pub spec fn y_near_p_encoding(b: [u8; 32]) -> bool {
+    b[0] >= 236 && b[0] <= 238 && b[1] == 255 && b[2] == 255 && b[3] == 255 && b[4] == 255 &&
+        b[5] == 255 && b[6] == 255 && b[7] == 255 && b[8] == 255 && b[9] == 255 &&
+        b[10] == 255 && b[11] == 255 && b[12] == 255 && b[13] == 255 && b[14] == 255 &&
+        b[15] == 255 && b[16] == 255 && b[17] == 255 && b[18] == 255 && b[19] == 255 &&
+        b[20] == 255 && b[21] == 255 && b[22] == 255 && b[23] == 255 && b[24] == 255 &&
+        b[25] == 255 && b[26] == 255 && b[27] == 255 && b[28] == 255 && b[29] == 255 &&
+        b[30] == 255 && (b[31] == 127 || b[31] == 255)
+}
+
+/// The order-8 y-coordinate 26e8958f...6d53fc05, with either sign bit.
+pub spec fn y_order8_a_encoding(b: [u8; 32]) -> bool {
+    b[0] == 38 && b[1] == 232 && b[2] == 149 && b[3] == 143 && b[4] == 194 && b[5] == 178 &&
+        b[6] == 39 && b[7] == 176 && b[8] == 69 && b[9] == 195 && b[10] == 244 &&
+        b[11] == 137 && b[12] == 242 && b[13] == 239 && b[14] == 152 && b[15] == 240 &&
+        b[16] == 213 && b[17] == 223 && b[18] == 172 && b[19] == 5 && b[20] == 211 &&
+        b[21] == 198 && b[22] == 51 && b[23] == 57 && b[24] == 177 && b[25] == 56 &&
+        b[26] == 2 && b[27] == 136 && b[28] == 109 && b[29] == 83 && b[30] == 252 &&
+        (b[31] == 5 || b[31] == 133)
+}
+
+/// The order-8 y-coordinate c7176a70...92ac037a = p minus the other, with either sign bit.
+pub spec fn y_order8_b_encoding(b: [u8; 32]) -> bool {
+    b[0] == 199 && b[1] == 23 && b[2] == 106 && b[3] == 112 && b[4] == 61 && b[5] == 77 &&
+        b[6] == 216 && b[7] == 79 && b[8] == 186 && b[9] == 60 && b[10] == 11 &&
+        b[11] == 118 && b[12] == 13 && b[13] == 16 && b[14] == 103 && b[15] == 15 &&
+        b[16] == 42 && b[17] == 32 && b[18] == 83 && b[19] == 250 && b[20] == 44 &&
+        b[21] == 57 && b[22] == 204 && b[23] == 198 && b[24] == 78 && b[25] == 199 &&
+        b[26] == 253 && b[27] == 119 && b[28] == 146 && b[29] == 172 && b[30] == 3 &&
+        (b[31] == 122 || b[31] == 250)
+}
+
+/// The 255-bit value of `b` (bit 255 ignored) is the y-coordinate of one of the eight points
+/// of order dividing 8, or the non-canonical alias of one: 0 and p (the two points of order
+/// 4), 1 and p + 1 (the identity), p - 1 (order 2) and the two order-8 values. Each of these
+/// decompresses with either sign bit.
+pub spec fn small_order_encoding(b: [u8; 32]) -> bool {
+    y_zero_or_one_encoding(b) || y_near_p_encoding(b) || y_order8_a_encoding(b) || y_order8_b_encoding(b)
+}
+
+/// Dalek 2 `VerifyingKey::from_bytes(key).is_ok()`: the key decompresses to a curve point,
+/// `decompresses(key)`. As in dalek, a y in [p, 2^255) is reduced, not refused, the sign bit is
+/// not refused when x = 0, and the identity and the other small-order points are accepted
+/// (`from_bytes` does not call `is_weak`): verify_strict and verify_prime_order refuse those.
+/// Public keys only; variable time. Proved: every small-order encoding is accepted. That the
+/// result equals decompresses(key) is shown by conformance/verifying_key_compare.py, not proved
+/// (see NOTES.md).
+pub fn verifying_key_valid(key: &[u8; 32]) -> bool
+    ensures small_order_encoding(key) ==> result;
+
+/// RFC 8032 section 7.1, TEST 1: seed, public key and signature of the empty message.
+const KAT_SEED: [u8; 32] = [157, 97, 177, 157, 239, 253, 90, 96, 186, 132, 74, 244, 146, 236, 44, 196, 68, 73, 197, 105, 123, 50, 105, 25, 112, 59, 172, 3, 28, 174, 127, 96];
+const KAT_KEY: [u8; 32] = [215, 90, 152, 1, 130, 177, 10, 183, 213, 75, 254, 211, 201, 100, 7, 58, 14, 225, 114, 243, 218, 166, 35, 37, 175, 2, 26, 104, 247, 7, 81, 26];
+const KAT_SIGNATURE: [u8; 64] = [229, 86, 67, 0, 195, 96, 172, 114, 144, 134, 226, 204, 128, 110, 130, 138, 132, 135, 127, 30, 184, 229, 217, 116, 216, 115, 224, 101, 34, 73, 1, 85, 95, 184, 130, 21, 144, 163, 59, 172, 198, 30, 57, 112, 28, 249, 180, 107, 210, 91, 245, 240, 89, 91, 190, 36, 101, 81, 65, 67, 142, 122, 16, 11];
+/// RFC 8032 section 7.1, TEST 2: public key and signature of the message 0x72.
+const KAT_KEY2: [u8; 32] = [61, 64, 23, 195, 232, 67, 137, 90, 146, 183, 10, 167, 77, 27, 126, 188, 156, 152, 44, 207, 46, 196, 150, 140, 192, 205, 85, 241, 42, 244, 102, 12];
+const KAT_SIGNATURE2: [u8; 64] = [146, 160, 9, 169, 240, 212, 202, 184, 114, 14, 130, 11, 95, 100, 37, 64, 162, 178, 123, 84, 22, 80, 63, 143, 179, 118, 34, 35, 235, 219, 105, 218, 8, 90, 193, 228, 62, 21, 153, 110, 69, 143, 54, 19, 208, 241, 29, 140, 56, 123, 46, 174, 180, 48, 42, 238, 176, 13, 41, 22, 18, 187, 12, 0];
+/// TEST 1 with S replaced by 2^256 - 1, which is not below the group order.
+const KAT_BAD_S: [u8; 64] = [229, 86, 67, 0, 195, 96, 172, 114, 144, 134, 226, 204, 128, 110, 130, 138, 132, 135, 127, 30, 184, 229, 217, 116, 216, 115, 224, 101, 34, 73, 1, 85, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255];
+
+// Examples run in the reference interpreter, which stops at 10,000,000 steps. A
+// verification fits; signing (two base-point multiplications) and prime-order
+// verification (an extra multiplication by the group order) do not, so their
+// known answers are in conformance/openssl_compare.py and their examples here are
+// the refusals that need no group work.
+example verify_strict(KAT_KEY, KAT_SIGNATURE, [0u8; 0]) == true;
+example verify_strict(KAT_KEY, KAT_BAD_S, [0u8; 0]) != true;
+example verify_strict(KAT_KEY2, KAT_SIGNATURE2, [114u8]) == true;
+example verify_strict(KAT_KEY2, KAT_SIGNATURE2, [115u8]) == false;
+example verify_prime_order([255u8; 32], KAT_SIGNATURE, [0u8; 0]) == false;
+example verify_prime_order([255u8; 32], KAT_SIGNATURE, [0u8; 0]) != true;
+example public_key(KAT_SEED) == KAT_KEY;
+example public_key(KAT_SEED) != [255u8; 32];
+example sign(KAT_SEED, [0u8; 0], 1usize, [0u8; 64] => [0u8; 64]) == false;
+example sign(KAT_SEED, [0u8; 0], 1usize, [0u8; 64] => [0u8; 64]) != true;
+example verify_prime_order_prefix(KAT_KEY, KAT_SIGNATURE, [7u8; 3], 4usize) == false;
+example verify_prime_order_prefix(KAT_KEY, KAT_SIGNATURE, [7u8; 3], 4usize) != true;
+example verify_prime_order_range(KAT_KEY, KAT_SIGNATURE, [7u8; 3], 2usize, 1usize) == false;
+example verify_prime_order_range(KAT_KEY, KAT_SIGNATURE, [7u8; 3], 2usize, 1usize) != true;
+
+/// Keys for verifying_key_valid: the identity (y = 1), y = p - 1 with the sign bit set (the
+/// order-2 point, x = 0), y = 2 (not on the curve), y = p + 3 (the non-canonical alias of the
+/// valid y = 3), y = p + 2 (the alias of 2), and y = 1/3, which curve25519-dalek's test
+/// `montgomery_to_edwards_rejects_twist` reaches from the twist point u = 2.
+const VK_IDENTITY: [u8; 32] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const VK_ORDER2_SIGNED: [u8; 32] = [236, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255];
+const VK_Y2: [u8; 32] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const VK_P_PLUS_3: [u8; 32] = [240, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127];
+const VK_P_PLUS_2: [u8; 32] = [239, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127];
+const VK_ONE_THIRD: [u8; 32] = [73, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85];
+
+// The small-order encodings take no group work. The other keys run one verify_equation in the
+// interpreter, which fits its step limit (as the verify_strict examples above do).
+example verifying_key_valid(VK_IDENTITY) == true;
+example verifying_key_valid(VK_IDENTITY) != false;
+example verifying_key_valid(VK_ORDER2_SIGNED) != false;
+example verifying_key_valid(KAT_KEY) == true;
+example verifying_key_valid(VK_P_PLUS_3) == true;
+example verifying_key_valid(VK_Y2) == false;
+example verifying_key_valid(VK_P_PLUS_2) == false;
+example verifying_key_valid(VK_ONE_THIRD) == false;
