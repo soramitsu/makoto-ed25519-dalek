@@ -172,3 +172,25 @@ example verifying_key_valid(VK_P_PLUS_3) == true;
 example verifying_key_valid(VK_Y2) == false;
 example verifying_key_valid(VK_P_PLUS_2) == false;
 example verifying_key_valid(VK_ONE_THIRD) == false;
+
+/// A table of public points, bound to one public key.
+pub struct Prepared {
+    points: edwards::Prepared,
+}
+
+pub spec fn disabled(key: [u8; 32]) -> Prepared {
+    Prepared { points: edwards::disabled(key) }
+}
+
+pub fn prepare(key: &[u8; 32]) -> Prepared
+    ensures forall |j in 0..32| edwards::bound_key(result.points)[j] == key[j];
+
+example prepare([0u8; 32]) == disabled([0u8; 32]);
+example prepare([0u8; 32]) != disabled([1u8; 32]);
+
+pub fn verify_prepared(p: &Prepared, key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool
+    ensures result ==> signature[63] <= 16
+    ensures result ==> forall |j in 0..32| edwards::bound_key(p.points)[j] == key[j];
+
+example verify_prepared(disabled([0u8; 32]), KAT_KEY, KAT_SIGNATURE, [0u8; 0]) == false;
+example verify_prepared(disabled([0u8; 32]), KAT_KEY, KAT_BAD_S, [0u8; 0]) != true;

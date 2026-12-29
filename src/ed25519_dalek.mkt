@@ -633,3 +633,23 @@ fn message_range_requires_an_ordered_in_bounds_span() {
     let outside = verify_prime_order_range(&key, &sig, &message, 0, 4);
     assert !reversed && !outside;
 }
+
+pub fn prepare(key: &[u8; 32]) -> Prepared {
+    Prepared { points: edwards::prepare(&key) }
+}
+
+pub fn verify_prepared(p: &Prepared, key: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool {
+    // S >= 2^252 + 2^253 can never be below the group order; verify_equation rejects
+    // it too, and this states the bound on the signature bytes directly.
+    if signature[63] > 16 {
+        return false;
+    }
+    let sig = ed25519::from_bytes(&signature);
+    let digest = match challenge(&sig.r, &key, &message, 0, message.len()) {
+        Some(d) => d,
+        None => {
+            return false;
+        }
+    };
+    edwards::verify_prepared(&p.points, &key, &sig.r, &sig.s, &digest)
+}
